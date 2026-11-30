@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: quh4gko8 <88831734+quh4gko8@users.noreply.github.com>
-Date: Tue, 21 Apr 2026 09:27:23 +0000
+Date: Wed, 18 Nov 2026 08:48:06 +0000
 Subject: [PATCH] Partially revert changes on UserActionableError enums
 
 The change https://chromium-review.googlesource.com/c/chromium/src/+/7772435
@@ -8,6 +8,15 @@ removes UserActionableError::{kNeedsSettingsConfirmation,kUnrecoverableError}.
 
 This is used on built-in login database backend which is still enabled
 downstream.
+
+The generated password_manager_buildflags.h is included from the public
+header components/sync/service/sync_service.h, so components/sync/service
+depends on it through public_deps. components/send_tab_to_self depends on
+it from the send_tab_to_self target, which includes it.
+
+The Android kNeedsUPMBackendUpgrade value is not defined when
+USE_LOGIN_DATABASE_AS_BACKEND is set. Nothing references it in that
+configuration, and the generated Java UserActionableError is unchanged.
 ---
  .../settings/AccountManagementFragment.java   |  3 --
  .../sync/settings/ManageSyncSettings.java     |  6 ----
@@ -274,7 +283,7 @@ index 58a26979eb754..7977ca50f0bca 100644
              return UserActionableError.BOOKMARKS_LIMIT_EXCEEDED;
          }
 diff --git a/components/password_manager/core/browser/password_store/password_store_built_in_backend.cc b/components/password_manager/core/browser/password_store/password_store_built_in_backend.cc
-index a504630aaddb7..a2a603548d44d 100644
+index 5d2fdd7de92cf..1d6aa6b683e47 100644
 --- a/components/password_manager/core/browser/password_store/password_store_built_in_backend.cc
 +++ b/components/password_manager/core/browser/password_store/password_store_built_in_backend.cc
 @@ -32,6 +32,8 @@
@@ -369,18 +378,20 @@ index a504630aaddb7..a2a603548d44d 100644
      case SyncError::kBookmarksLimitExceeded:
  #if BUILDFLAG(IS_IOS)
 diff --git a/components/send_tab_to_self/BUILD.gn b/components/send_tab_to_self/BUILD.gn
-index 31bb0041a09a1..e34acf078f6a0 100644
+index 31bb0041a09a1..e4cc5caa62982 100644
 --- a/components/send_tab_to_self/BUILD.gn
 +++ b/components/send_tab_to_self/BUILD.gn
-@@ -149,4 +149,8 @@ source_set("unit_tests") {
-     "//testing/gtest",
-     "//url",
+@@ -61,6 +61,10 @@ static_library("send_tab_to_self") {
+     "//components/send_tab_to_self/proto:send_tab_to_self_proto",
+     "//components/sync_device_info",
    ]
 +
 +  deps += [
 +    "//components/password_manager/core/browser:password_manager_buildflags",
 +  ]
  }
+ 
+ source_set("features") {
 diff --git a/components/send_tab_to_self/DEPS b/components/send_tab_to_self/DEPS
 index 6b01f49aef3c7..52d60a818265e 100644
 --- a/components/send_tab_to_self/DEPS
@@ -446,7 +457,7 @@ index 6591e14694b5e..4cba7f861ab6e 100644
    }
  }
 diff --git a/components/sync/service/BUILD.gn b/components/sync/service/BUILD.gn
-index ea7b0dddbe162..ed7a6dff7ab2e 100644
+index ea7b0dddbe162..2452bcccf4c38 100644
 --- a/components/sync/service/BUILD.gn
 +++ b/components/sync/service/BUILD.gn
 @@ -141,4 +141,8 @@ static_library("service") {
@@ -454,7 +465,7 @@ index ea7b0dddbe162..ed7a6dff7ab2e 100644
      ]
    }
 +
-+  deps += [
++  public_deps += [
 +    "//components/password_manager/core/browser:password_manager_buildflags",
 +  ]
  }

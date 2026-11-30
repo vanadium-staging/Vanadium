@@ -737,10 +737,10 @@ index 051ffd1259dd1..5681972b53380 100644
  
  void ExternalProcessImporterHost::OnImportLockDialogEnd(bool is_continue) {
 diff --git a/chrome/browser/ui/android/strings/android_chrome_strings.grd b/chrome/browser/ui/android/strings/android_chrome_strings.grd
-index 1b9bc4349ea82..20f417b51ed58 100644
+index aebc74cd99e62..361a9626c6c9f 100644
 --- a/chrome/browser/ui/android/strings/android_chrome_strings.grd
 +++ b/chrome/browser/ui/android/strings/android_chrome_strings.grd
-@@ -5092,6 +5092,15 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Vanadium
+@@ -4958,6 +4958,15 @@ To change this setting, <ph name="BEGIN_LINK">BEGIN_LINK</ph>delete the Vanadium
        <message name="IDS_SORT_BY_LAST_OPENED"  desc="Option in the bookmarks manager to sort by last opened. [CHAR_LIMIT=24]">
          Sort by last opened
        </message>
@@ -876,13 +876,13 @@ index 648d54cb843e8..88d39e6183c84 100644
    services.Add(RunReadAloudPlaybackControllerFactory);
  #endif  // BUILDFLAG(IS_ANDROID)
 diff --git a/vanadium/chromium_src/chrome/browser/android/android_cc_ext_deps.gni b/vanadium/chromium_src/chrome/browser/android/android_cc_ext_deps.gni
-index 58b412f1e544b..16b3d294e271c 100644
+index 3952ab45bb173..9defdb80d6213 100644
 --- a/vanadium/chromium_src/chrome/browser/android/android_cc_ext_deps.gni
 +++ b/vanadium/chromium_src/chrome/browser/android/android_cc_ext_deps.gni
 @@ -7,6 +7,7 @@
  # Three lines of code for minimizing conflicts in rebasing changes
  android_cc_ext_full_path_deps = [
-   "//chrome/browser/password_entry_edit/android",
+   "//vanadium/chromium_src/chrome/browser/password_entry_edit/android",
 +  "//chrome/browser/importer:vanadium_impl",
    "//vanadium/chromium_src/chrome/browser/flags/ext/android:features",
  ]

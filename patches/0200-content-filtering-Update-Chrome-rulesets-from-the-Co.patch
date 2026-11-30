@@ -1,21 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Zoraver Kang <Zoraver@users.noreply.github.com>
 Date: Mon, 26 Sep 2022 23:43:14 -0400
-Subject: [PATCH] content-filtering: Add update handling of subresource filter
- component from config apk
+Subject: [PATCH] content-filtering: Update Chrome rulesets from the Config APK
 
-This is a combination of 2 commits.
+Check the indexed version before fetching the payload. Hand the staged
+file and its config version to the native ruleset service for indexing
+and publication. Allow a same-version refresh when languages change.
 
-JNI bind RulesetService.IndexAndStoreAndPublishRulesetIfNeeded()
-
-JNI bind RulesetService.GetMostRecentlyIndexedVersion()
+Keep access to BrowserProcess inside the Chrome-side updater and declare
+a private GN dependency on the target that owns browser_process.h.
 ---
- .../subresource_filter/ext/android/BUILD.gn   | 42 ++++++++++
+ .../subresource_filter/ext/android/BUILD.gn   | 42 +++++++++++
  .../subresource_filter/ext/android/DEPS       | 11 +++
- .../subresource_filter/RulesetUpdater.java    | 80 +++++++++++++++++++
- .../ext/android/ruleset_updater.cc            | 63 +++++++++++++++
- .../ext/android/ruleset_updater.h             | 17 ++++
- 5 files changed, 213 insertions(+)
+ .../subresource_filter/RulesetUpdater.java    | 71 +++++++++++++++++++
+ .../ext/android/ruleset_updater.cc            | 63 ++++++++++++++++
+ .../ext/android/ruleset_updater.h             | 17 +++++
+ 5 files changed, 204 insertions(+)
  create mode 100644 vanadium/chromium_src/chrome/browser/subresource_filter/ext/android/BUILD.gn
  create mode 100644 vanadium/chromium_src/chrome/browser/subresource_filter/ext/android/DEPS
  create mode 100644 vanadium/chromium_src/chrome/browser/subresource_filter/ext/android/java/src/org/chromium/chrome/browser/subresource_filter/RulesetUpdater.java
@@ -89,10 +89,10 @@ index 0000000000000..5250b2956bebc
 +}
 diff --git a/vanadium/chromium_src/chrome/browser/subresource_filter/ext/android/java/src/org/chromium/chrome/browser/subresource_filter/RulesetUpdater.java b/vanadium/chromium_src/chrome/browser/subresource_filter/ext/android/java/src/org/chromium/chrome/browser/subresource_filter/RulesetUpdater.java
 new file mode 100644
-index 0000000000000..7f547b724ebc9
+index 0000000000000..19c0e2197462e
 --- /dev/null
 +++ b/vanadium/chromium_src/chrome/browser/subresource_filter/ext/android/java/src/org/chromium/chrome/browser/subresource_filter/RulesetUpdater.java
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,71 @@
 +// Copyright 2022-2024 GrapheneOS
 +// Use of this source code is governed by a GPL-2.0-style license that can be
 +// found in the LICENSE file.
@@ -107,7 +107,6 @@ index 0000000000000..7f547b724ebc9
 +import org.jni_zero.JNINamespace;
 +import org.jni_zero.NativeMethods;
 +
-+import app.vanadium.config.SubresourceFilterComponentUtils;
 +import app.vanadium.config.VanadiumConfParser;
 +
 +@JNINamespace("subresource_filter")
@@ -147,16 +146,8 @@ index 0000000000000..7f547b724ebc9
 +            }
 +        }
 +
-+        byte[] unindexedRulesetData = SubresourceFilterFetching.getUnindexedRulesetData();
-+        if (unindexedRulesetData == null) {
-+            return;
-+        }
-+
-+        SubresourceFilterComponentUtils.writeCurrentContents();
-+
-+        String unindexedContentFilePath = SubresourceFilterComponentUtils.getFilePathForParsing();
++        String unindexedContentFilePath = SubresourceFilterFetching.writeUnindexedRuleset();
 +        if (unindexedContentFilePath == null) {
-+            Log.w(TAG, "Unable to update ruleset with ignoreVersionCheck: " + ignoreVersionCheck);
 +            return;
 +        }
 +

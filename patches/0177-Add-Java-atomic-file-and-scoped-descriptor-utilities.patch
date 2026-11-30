@@ -1,15 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: quh4gko8 <88831734+quh4gko8@users.noreply.github.com>
 Date: Mon, 15 Jul 2024 15:29:50 +0000
-Subject: [PATCH] Include a java port of atomic file and scoped file descriptor
- utility classes from Apps app
+Subject: [PATCH] Add Java atomic file and scoped descriptor utilities
 
+Port AtomicFile2 and ScopedFileDescriptor from the Apps app. Keep the
+utilities independent of Chromium's base libraries so standalone Config
+APK code can use them.
 ---
  vanadium/ext/utils/BUILD.gn                   | 19 ++++
+ vanadium/ext/utils/DEPS                       | 33 +++++++
  .../app/vanadium/ext/utils/AtomicFile2.java   | 97 +++++++++++++++++++
  .../ext/utils/ScopedFileDescriptor.java       | 44 +++++++++
- 3 files changed, 160 insertions(+)
+ 4 files changed, 193 insertions(+)
  create mode 100644 vanadium/ext/utils/BUILD.gn
+ create mode 100644 vanadium/ext/utils/DEPS
  create mode 100644 vanadium/ext/utils/java/src/app/vanadium/ext/utils/AtomicFile2.java
  create mode 100644 vanadium/ext/utils/java/src/app/vanadium/ext/utils/ScopedFileDescriptor.java
 
@@ -38,6 +42,45 @@ index 0000000000000..536387ab356cc
 +  chromium_code = false
 +  enable_errorprone = true
 +}
+diff --git a/vanadium/ext/utils/DEPS b/vanadium/ext/utils/DEPS
+new file mode 100644
+index 0000000000000..c1b42c015a77f
+--- /dev/null
++++ b/vanadium/ext/utils/DEPS
+@@ -0,0 +1,33 @@
++# Copyright 2026 GrapheneOS
++# Use of this source code is governed by a GPL-2.0-only style license that can be
++# found in the LICENSE file.
++
++# Keep these shared utilities independent of //base and other Vanadium code.
++# Revoke inherited allowances as third_party/DEPS does.
++include_rules = [
++  "-base",
++  "-build",
++  "-ipc",
++  "-third_party/perfetto/include/perfetto/tracing",
++  "-third_party/perfetto/include/perfetto/test",
++  "-partition_alloc",
++  "-library_loaders",
++  "-testing",
++  "-third_party/jni_zero",
++  "-third_party/google_benchmark/src/include/benchmark/benchmark.h",
++  "-third_party/icu/source/common/unicode",
++  "-third_party/icu/source/i18n/unicode",
++  "-url",
++  "-third_party/crubit/support",
++  "-third_party/abseil-cpp",
++  "-third_party/abseil-cpp/absl/hash/hash_testing.h",
++  "-third_party/abseil-cpp/absl/strings/ascii.h",
++  "-third_party/abseil-cpp/absl/strings/cord.h",
++  "-third_party/abseil-cpp/absl/strings/str_format.h",
++
++  # checkdeps adds an implicit "+<dir>" for every ancestor, including
++  # "+vanadium" (buildtools/checkdeps/builddeps.py). Deny it first, so that
++  # only vanadium/ext/utils itself is allowed.
++  "-vanadium",
++  "+vanadium/ext/utils",
++]
 diff --git a/vanadium/ext/utils/java/src/app/vanadium/ext/utils/AtomicFile2.java b/vanadium/ext/utils/java/src/app/vanadium/ext/utils/AtomicFile2.java
 new file mode 100644
 index 0000000000000..fa034f69e47f0
