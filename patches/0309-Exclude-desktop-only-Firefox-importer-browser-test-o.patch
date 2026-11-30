@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: quh4gko8 <88831734+quh4gko8@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 08:02:19 +0000
+Subject: [PATCH] Exclude desktop-only Firefox importer browser test on Android
+
+The bookmark import/export feature loads this BUILD file on Android.
+Upstream dae7dda0c9faa added a Firefox importer browser test that
+depends on the desktop-only in_process_browser_test harness.
+---
+ chrome/browser/importer/BUILD.gn | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/chrome/browser/importer/BUILD.gn b/chrome/browser/importer/BUILD.gn
+index a06aff0f86c79..b687502b38e16 100644
+--- a/chrome/browser/importer/BUILD.gn
++++ b/chrome/browser/importer/BUILD.gn
+@@ -113,7 +113,7 @@ source_set("browser_tests") {
+     "//testing/gtest",
+   ]
+ 
+-  if (!is_chromeos) {
++  if (!is_chromeos && !is_android) {
+     sources += [ "firefox_importer_browsertest.cc" ]
+ 
+     deps += [
