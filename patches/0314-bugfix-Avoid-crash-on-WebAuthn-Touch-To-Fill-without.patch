@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: quh4gko8 <88831734+quh4gko8@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 04:51:46 +0000
+Subject: [PATCH] [bugfix] Avoid crash on WebAuthn Touch To Fill without
+ password driver
+
+A modal WebAuthn get request in Play Services and Credential Manager
+parallel mode shows Touch To Fill once Play Services returns its
+credential list. The sheet is set up with the frame's password manager
+driver, which is looked up without a null check.
+
+The driver factory is only created for a tab when the built-in password
+manager provides autofill. Vanadium defaults to Android autofill
+("Autofill using another service"), so with the default setting there
+is no driver and the browser process crashes with a null dereference in
+WebAuthnRequestDelegateAndroid::MaybeShowTouchToFillSheet.
+
+Touch To Fill can't be shown without a driver because the keyboard
+visibility controller needs its frame, so complete the request through
+the existing non-credential error path instead. The request ends there,
+so also clear the Credential Manager results and launch callback that
+the parallel Credential Manager query registered for the frame.
+
+Add unit tests for a frame without a driver, including the case where
+both queries succeeded.
+---
+ .../webauthn_request_delegate_android.cc      |  27 ++-
+ .../password_manager_unit_tests_ext_deps.gni  |   1 +
+ .../chrome/browser/webauthn/android/BUILD.gn  |  25 +++
+ .../chrome/browser/webauthn/android/DEPS      |  15 ++
+ ...authn_request_delegate_android_unittest.cc | 200 ++++++++++++++++++
+ 5 files changed, 264 insertions(+), 4 deletions(-)
+ create mode 100644 vanadium/chromium_src/chrome/browser/webauthn/android/BUILD.gn
+ create mode 100644 vanadium/chromium_src/chrome/browser/webauthn/android/DEPS
+ create mode 100644 vanadium/chromium_src/chrome/browser/webauthn/android/webauthn_request_delegate_android_unittest.cc
+
+diff --git a/chrome/browser/webauthn/android/webauthn_request_delegate_android.cc b/chrome/browser/webauthn/android/webauthn_request_delegate_android.cc
+index e7ee8ee05eec3..5958390478502 100644
+--- a/chrome/browser/webauthn/android/webauthn_request_delegate_android.cc
++++ b/chrome/browser/webauthn/android/webauthn_request_delegate_android.cc
+@@ -152,6 +152,27 @@ void WebAuthnRequestDelegateAndroid::MaybeShowTouchToFillSheet(
+     return;
+   }
+ 
++  // Vanadium: the driver is null when the tab has no password manager driver
++  // factory, which is the case when Android autofill replaces the built-in
++  // password manager. Touch To Fill can't be shown without it, so end the
++  // request through the error path instead of crashing. The request ends here,
++  // so also drop the Credential Manager results that the parallel query
++  // registered for this frame, including the callback that would launch
++  // Credential Manager for this request.
++  ContentPasswordManagerDriver* driver =
++      ContentPasswordManagerDriver::GetForRenderFrameHost(frame_host);
++  if (!driver) {
++    if (WebAuthnCredManDelegate* cred_man_delegate =
++            WebAuthnCredManDelegateFactory::GetFactory(web_contents())
++                ->GetRequestDelegate(frame_host)) {
++      cred_man_delegate->CleanUpConditionalRequest();
++    }
++    if (non_credential_callback_) {
++      non_credential_callback_.Run(webauthn::NonCredentialReturnReason::kError);
++    }
++    return;
++  }
++
+   std::vector<TouchToFillPasswordManagerView::Credential> credentials;
+   credentials.reserve(passkey_credentials.size() + password_credentials.size());
+   credentials.insert(credentials.end(), passkey_credentials.begin(),
+@@ -175,10 +196,8 @@ void WebAuthnRequestDelegateAndroid::MaybeShowTouchToFillSheet(
+             visibility_controller_->AsWeakPtr(),
+             /*grouped_credential_sheet_controller=*/nullptr);
+   }
+-  touch_to_fill_controller_->InitData(
+-      std::move(credentials),
+-      ContentPasswordManagerDriver::GetForRenderFrameHost(frame_host)
+-          ->AsWeakPtrImpl());
++  touch_to_fill_controller_->InitData(std::move(credentials),
++                                      driver->AsWeakPtrImpl());
+   ChromePasswordManagerClient* password_client =
+       ChromePasswordManagerClient::FromWebContents(web_contents());
+   bool should_show_hybrid_option = !hybrid_closure_.is_null() && !is_immediate;
+diff --git a/vanadium/chromium_src/chrome/browser/password_manager/android/password_manager_unit_tests_ext_deps.gni b/vanadium/chromium_src/chrome/browser/password_manager/android/password_manager_unit_tests_ext_deps.gni
+index 7fca477a10af2..45be2856278a1 100644
+--- a/vanadium/chromium_src/chrome/browser/password_manager/android/password_manager_unit_tests_ext_deps.gni
++++ b/vanadium/chromium_src/chrome/browser/password_manager/android/password_manager_unit_tests_ext_deps.gni
+@@ -7,6 +7,7 @@
+ # Three lines of code for minimizing conflicts in rebasing changes
+ password_manager_unit_tests_ext_full_path_deps = [
+   "//vanadium/chromium_src/chrome/browser/password_manager/android:unit_tests",
++  "//vanadium/chromium_src/chrome/browser/webauthn/android:unit_tests",
+ ]
+ # Three lines of code for minimizing conflicts in rebasing changes
+ # Three lines of code for minimizing conflicts in rebasing changes
+diff --git a/vanadium/chromium_src/chrome/browser/webauthn/android/BUILD.gn b/vanadium/chromium_src/chrome/browser/webauthn/android/BUILD.gn
+new file mode 100644
+index 0000000000000..d855f08a42356
+--- /dev/null
++++ b/vanadium/chromium_src/chrome/browser/webauthn/android/BUILD.gn
+@@ -0,0 +1,25 @@
++# Copyright 2026 GrapheneOS
++# Use of this source code is governed by a GPL-2.0-only style license that can be
++# found in the LICENSE file.
++
++# Linked into unit_tests through password_manager_unit_tests_ext_deps.gni.
++source_set("unit_tests") {
++  testonly = true
++  sources = [ "webauthn_request_delegate_android_unittest.cc" ]
++
++  deps = [
++    "//base",
++    "//base/test:test_support",
++    "//chrome/browser/webauthn:webauthn_request_delegate_android",
++    "//chrome/test/base:chrome_render_view_host_test_harness",
++    "//components/password_manager/content/browser",
++    "//components/webauthn/android",
++    "//components/webauthn/android:test_support",
++    "//content/public/browser",
++    "//content/test:test_support",
++    "//device/fido",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//url",
++  ]
++}
+diff --git a/vanadium/chromium_src/chrome/browser/webauthn/android/DEPS b/vanadium/chromium_src/chrome/browser/webauthn/android/DEPS
+new file mode 100644
+index 0000000000000..73af259a9e5be
+--- /dev/null
++++ b/vanadium/chromium_src/chrome/browser/webauthn/android/DEPS
+@@ -0,0 +1,15 @@
++# Copyright 2026 GrapheneOS
++# Use of this source code is governed by a GPL-2.0-only style license that can be
++# found in the LICENSE file.
++
++specific_include_rules = {
++  "webauthn_request_delegate_android_unittest[.]cc": [
++    "+chrome/browser/webauthn/android",
++    "+chrome/test/base",
++    "+components/password_manager/content/browser",
++    "+components/webauthn/android",
++    "+content/public/browser",
++    "+content/public/test",
++    "+device/fido",
++  ],
++}
+diff --git a/vanadium/chromium_src/chrome/browser/webauthn/android/webauthn_request_delegate_android_unittest.cc b/vanadium/chromium_src/chrome/browser/webauthn/android/webauthn_request_delegate_android_unittest.cc
+new file mode 100644
+index 0000000000000..2ba1fb5032812
+--- /dev/null
++++ b/vanadium/chromium_src/chrome/browser/webauthn/android/webauthn_request_delegate_android_unittest.cc
+@@ -0,0 +1,200 @@
++// Copyright 2026 GrapheneOS
++// Use of this source code is governed by a GPL-2.0-only style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/webauthn/android/webauthn_request_delegate_android.h"
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/test/mock_callback.h"
++#include "chrome/test/base/chrome_render_view_host_test_harness.h"
++#include "components/password_manager/content/browser/content_password_manager_driver.h"
++#include "components/password_manager/content/browser/content_password_manager_driver_factory.h"
++#include "components/webauthn/android/stub_webauthn_client_android.h"
++#include "components/webauthn/android/webauthn_client_android.h"
++#include "components/webauthn/android/webauthn_cred_man_delegate.h"
++#include "components/webauthn/android/webauthn_cred_man_delegate_factory.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/test/navigation_simulator.h"
++#include "content/public/test/test_renderer_host.h"
++#include "device/fido/discoverable_credential_metadata.h"
++#include "device/fido/public/fido_types.h"
++#include "device/fido/public/public_key_credential_user_entity.h"
++#include "testing/gmock/include/gmock/gmock.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "url/gurl.h"
++
++namespace {
++
++using password_manager::ContentPasswordManagerDriver;
++using password_manager::ContentPasswordManagerDriverFactory;
++using ::testing::_;
++using webauthn::WebAuthnCredManDelegate;
++using webauthn::WebAuthnCredManDelegateFactory;
++
++constexpr char kRpId[] = "example.com";
++constexpr char kUrl[] = "https://example.com/login";
++
++device::DiscoverableCredentialMetadata MakeCredential() {
++  return device::DiscoverableCredentialMetadata(
++      device::AuthenticatorType::kOther, kRpId, std::vector<uint8_t>{1, 2, 3},
++      device::PublicKeyCredentialUserEntity(std::vector<uint8_t>{4, 5, 6},
++                                            "user@example.com", "User"),
++      /*provider_name=*/std::nullopt);
++}
++
++// Tests a tab without the password manager driver factory. Vanadium creates
++// that factory only when the built-in password manager provides autofill, so
++// with its default of Android autofill a frame has no driver.
++class WebAuthnRequestDelegateAndroidNoDriverTest
++    : public ChromeRenderViewHostTestHarness {
++ protected:
++  void SetUp() override {
++    ChromeRenderViewHostTestHarness::SetUp();
++    // The browser always has a WebAuthn client. Without one, the Credential
++    // Manager delegate factory hands out no delegate.
++    webauthn::WebAuthnClientAndroid::SetClient(
++        std::make_unique<webauthn::StubWebAuthnClientAndroid>());
++    content::NavigationSimulator::NavigateAndCommitFromBrowser(web_contents(),
++                                                               GURL(kUrl));
++    content::RenderFrameHostTester::For(main_rfh())
++        ->InitializeRenderFrameIfNeeded();
++    ASSERT_FALSE(
++        ContentPasswordManagerDriverFactory::FromWebContents(web_contents()));
++    ASSERT_FALSE(
++        ContentPasswordManagerDriver::GetForRenderFrameHost(main_rfh()));
++  }
++
++  void TearDown() override {
++    webauthn::WebAuthnClientAndroid::ClearClientForTesting();
++    ChromeRenderViewHostTestHarness::TearDown();
++  }
++
++  void StartRequest(
++      std::vector<device::DiscoverableCredentialMetadata> credentials,
++      webauthn::AssertionMediationType mediation_type) {
++    WebAuthnRequestDelegateAndroid::GetRequestDelegate(main_rfh())
++        ->OnWebAuthnRequestPending(
++            main_rfh(), std::move(credentials), mediation_type,
++            passkey_callback_.Get(), password_callback_.Get(),
++            hybrid_closure_.Get(), non_credential_callback_.Get());
++  }
++
++  base::MockCallback<base::RepeatingCallback<void(const std::vector<uint8_t>&)>>
++      passkey_callback_;
++  base::MockCallback<
++      base::RepeatingCallback<void(std::u16string_view, std::u16string_view)>>
++      password_callback_;
++  base::MockRepeatingClosure hybrid_closure_;
++  base::MockCallback<
++      base::RepeatingCallback<void(webauthn::NonCredentialReturnReason)>>
++      non_credential_callback_;
++};
++
++TEST_F(WebAuthnRequestDelegateAndroidNoDriverTest, ModalWithoutCredentials) {
++  EXPECT_CALL(non_credential_callback_,
++              Run(webauthn::NonCredentialReturnReason::kError));
++  EXPECT_CALL(passkey_callback_, Run(_)).Times(0);
++  EXPECT_CALL(hybrid_closure_, Run()).Times(0);
++
++  StartRequest({}, webauthn::AssertionMediationType::kModal);
++}
++
++TEST_F(WebAuthnRequestDelegateAndroidNoDriverTest, ModalWithCredential) {
++  EXPECT_CALL(non_credential_callback_,
++              Run(webauthn::NonCredentialReturnReason::kError));
++  EXPECT_CALL(passkey_callback_, Run(_)).Times(0);
++  EXPECT_CALL(hybrid_closure_, Run()).Times(0);
++
++  StartRequest({MakeCredential()}, webauthn::AssertionMediationType::kModal);
++}
++
++TEST_F(WebAuthnRequestDelegateAndroidNoDriverTest, ImmediatePasskeysOnly) {
++  EXPECT_CALL(non_credential_callback_,
++              Run(webauthn::NonCredentialReturnReason::kError));
++  EXPECT_CALL(passkey_callback_, Run(_)).Times(0);
++
++  StartRequest({MakeCredential()},
++               webauthn::AssertionMediationType::kImmediatePasskeysOnly);
++}
++
++// In BOTH mode the Credential Manager query can succeed first: its results and
++// a callback that launches Credential Manager for this request are registered
++// for the frame before the Play Services list arrives. Ending the request
++// because there is no driver must also remove that registration.
++TEST_F(WebAuthnRequestDelegateAndroidNoDriverTest,
++       BothBackendsSucceeded_ClearsCredManRegistration) {
++  WebAuthnCredManDelegate* cred_man_delegate =
++      WebAuthnCredManDelegateFactory::GetFactory(web_contents())
++          ->GetRequestDelegate(main_rfh());
++  ASSERT_TRUE(cred_man_delegate);
++  base::MockCallback<base::RepeatingCallback<void(bool)>> launch_cred_man;
++  cred_man_delegate->OnCredManConditionalRequestPending(
++      /*has_results=*/true, launch_cred_man.Get());
++  ASSERT_EQ(cred_man_delegate->HasPasskeys(),
++            WebAuthnCredManDelegate::kHasPasskeys);
++
++  EXPECT_CALL(non_credential_callback_,
++              Run(webauthn::NonCredentialReturnReason::kError));
++  EXPECT_CALL(passkey_callback_, Run(_)).Times(0);
++  EXPECT_CALL(hybrid_closure_, Run()).Times(0);
++  EXPECT_CALL(launch_cred_man, Run(_)).Times(0);
++
++  StartRequest({MakeCredential()}, webauthn::AssertionMediationType::kModal);
++
++  EXPECT_EQ(cred_man_delegate->HasPasskeys(),
++            WebAuthnCredManDelegate::kNotReady);
++  // A later UI request for this frame must not launch the ended request.
++  cred_man_delegate->TriggerCredManUi(
++      WebAuthnCredManDelegate::RequestPasswords(false));
++}
++
++// After the failed request has been cleaned up, a new request on the same
++// document must be accepted and must fail the same way. A request rejected
++// because another one is still pending would also fail with kError, but only
++// the driver check removes the Credential Manager registration made for the
++// new request, which tells the two apart.
++TEST_F(WebAuthnRequestDelegateAndroidNoDriverTest, SecondRequestAfterCleanup) {
++  EXPECT_CALL(non_credential_callback_,
++              Run(webauthn::NonCredentialReturnReason::kError));
++  StartRequest({}, webauthn::AssertionMediationType::kModal);
++  testing::Mock::VerifyAndClearExpectations(&non_credential_callback_);
++  WebAuthnRequestDelegateAndroid::GetRequestDelegate(main_rfh())
++      ->CleanupWebAuthnRequest();
++
++  WebAuthnCredManDelegate* cred_man_delegate =
++      WebAuthnCredManDelegateFactory::GetFactory(web_contents())
++          ->GetRequestDelegate(main_rfh());
++  ASSERT_TRUE(cred_man_delegate);
++  base::MockCallback<base::RepeatingCallback<void(bool)>> launch_cred_man;
++  cred_man_delegate->OnCredManConditionalRequestPending(
++      /*has_results=*/true, launch_cred_man.Get());
++  ASSERT_EQ(cred_man_delegate->HasPasskeys(),
++            WebAuthnCredManDelegate::kHasPasskeys);
++
++  // The registration is removed before the request is ended.
++  EXPECT_CALL(non_credential_callback_,
++              Run(webauthn::NonCredentialReturnReason::kError))
++      .WillOnce([cred_man_delegate](webauthn::NonCredentialReturnReason) {
++        EXPECT_EQ(cred_man_delegate->HasPasskeys(),
++                  WebAuthnCredManDelegate::kNotReady);
++      });
++  EXPECT_CALL(passkey_callback_, Run(_)).Times(0);
++  EXPECT_CALL(hybrid_closure_, Run()).Times(0);
++  EXPECT_CALL(launch_cred_man, Run(_)).Times(0);
++
++  StartRequest({}, webauthn::AssertionMediationType::kModal);
++
++  EXPECT_EQ(cred_man_delegate->HasPasskeys(),
++            WebAuthnCredManDelegate::kNotReady);
++  cred_man_delegate->TriggerCredManUi(
++      WebAuthnCredManDelegate::RequestPasswords(false));
++}
++
++}  // namespace
