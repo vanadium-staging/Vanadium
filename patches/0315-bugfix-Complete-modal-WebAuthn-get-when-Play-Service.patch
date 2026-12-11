@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: quh4gko8 <88831734+quh4gko8@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 04:51:54 +0000
+Subject: [PATCH] [bugfix] Complete modal WebAuthn get when Play Services
+ enumeration fails
+
+In Play Services and Credential Manager parallel mode, a modal get
+request without an allow list prefetches from Credential Manager and
+enumerates Play Services credentials at the same time. The prefetch
+result is only handed to the browser bridge, and the request's UI is
+shown from the Play Services credential list.
+
+If the enumeration fails, for example because Play Services doesn't
+recognise the browser's signing certificate, the barrier runs only the
+Credential Manager callback. Nothing shows UI or completes the request,
+so navigator.credentials.get() never settles.
+
+Let the barrier run a separate callback in that case. For modal
+requests, it sends the request to Credential Manager the same way as a
+modal request in Credential Manager only mode, so a selected credential,
+the user cancelling or no credentials being found completes the request
+once. The platform picker's lifecycle and the handling of an abort from
+the relying party are those of a modal Credential Manager only request:
+once the picker is open, an abort leaves the request pending until the
+picker returns. Unlike that path, the fallback keeps asking Google
+Password Manager to ignore the request, as the parallel prefetch did,
+and doesn't retry through Play Services when Credential Manager finds
+no credentials. If both discovery calls fail, the request still fails
+with NotAllowedError.
+---
+ .../chromium/components/webauthn/Barrier.java |  44 ++++++-
+ .../webauthn/cred_man/CredManHelper.java      |  46 +++++++-
+ ...Fido2CredentialRequestRobolectricTest.java | 109 ++++++++++++++++++
+ .../CredManHelperRobolectricTest.java         |  87 ++++++++++++++
+ 4 files changed, 283 insertions(+), 3 deletions(-)
+
+diff --git a/components/webauthn/android/java/src/org/chromium/components/webauthn/Barrier.java b/components/webauthn/android/java/src/org/chromium/components/webauthn/Barrier.java
+index 4f1c98769e608..482c5f1349628 100644
+--- a/components/webauthn/android/java/src/org/chromium/components/webauthn/Barrier.java
++++ b/components/webauthn/android/java/src/org/chromium/components/webauthn/Barrier.java
+@@ -59,6 +59,11 @@ public class Barrier {
+     private final AuthenticationContextProvider mAuthenticationContextProvider;
+     @Nullable private Runnable mFido2ApiRunnable;
+     @Nullable private Runnable mCredManRunnable;
++    // Vanadium: runs instead of mCredManRunnable when the Fido2 call failed in BOTH mode.
++    @Nullable private Runnable mCredManRunnableAfterFido2ApiFailure;
++    // Vanadium: set once mCredManRunnableAfterFido2ApiFailure has run. The request then belongs to
++    // that callback, so later Fido2 failures run neither CredMan callback.
++    private boolean mCredManRanAfterFido2ApiFailure;
+     private @Status int mFido2ApiStatus;
+     private @Status int mCredManStatus;
+     private int mFido2ApiError;
+@@ -91,7 +96,20 @@ public class Barrier {
+     }
+ 
+     public void onCredManSuccessful(Runnable onBarrierComplete) {
++        // Vanadium: delegates to the overload below, without a Fido2 failure callback.
++        onCredManSuccessful(onBarrierComplete, null);
++    }
++
++    /**
++     * Vanadium: like {@link #onCredManSuccessful(Runnable)}, but in BOTH mode runs {@code
++     * onFido2ApiFailed} instead of {@code onBarrierComplete} if the Fido2 API call fails. This lets
++     * a request whose UI depends on the Fido2 API result complete through Credential Manager.
++     */
++    public void onCredManSuccessful(
++            Runnable onBarrierComplete, @Nullable Runnable onFido2ApiFailed) {
+         mCredManRunnable = onBarrierComplete;
++        // Vanadium: stored for runCredManCallbackAfterFido2ApiFailure().
++        mCredManRunnableAfterFido2ApiFailure = onFido2ApiFailed;
+         switch (mFido2ApiStatus) {
+             case Status.SUCCESS:
+                 maybeRunSuccessCallbacks(CallbacksToRun.RUN_BOTH);
+@@ -100,9 +118,12 @@ public class Barrier {
+                 mCredManStatus = Status.SUCCESS;
+                 break;
+             case Status.NONE:
+-            case Status.FAILURE:
+                 maybeRunSuccessCallbacks(CallbacksToRun.RUN_CRED_MAN_CALLBACK);
+                 break;
++            // Vanadium: FAILURE was handled with NONE; it now runs the Fido2 failure callback.
++            case Status.FAILURE:
++                runCredManCallbackAfterFido2ApiFailure();
++                break;
+         }
+     }
+ 
+@@ -142,7 +163,8 @@ public class Barrier {
+     public void onFido2ApiFailed(int error) {
+         switch (mCredManStatus) {
+             case Status.SUCCESS:
+-                maybeRunSuccessCallbacks(CallbacksToRun.RUN_CRED_MAN_CALLBACK);
++                // Vanadium: was maybeRunSuccessCallbacks(CallbacksToRun.RUN_CRED_MAN_CALLBACK).
++                runCredManCallbackAfterFido2ApiFailure();
+                 break;
+             case Status.WAITING:
+                 mFido2ApiError = error;
+@@ -208,9 +230,27 @@ public class Barrier {
+         }
+     }
+ 
++    // Vanadium: see onCredManSuccessful(Runnable, Runnable). The handoff is recorded before the
++    // callback runs, so a duplicate or re-entrant Fido2 failure can neither run it again nor fall
++    // through to mCredManRunnable.
++    private void runCredManCallbackAfterFido2ApiFailure() {
++        if (mCredManRanAfterFido2ApiFailure) return;
++        Runnable onFido2ApiFailed = mCredManRunnableAfterFido2ApiFailure;
++        mCredManRunnableAfterFido2ApiFailure = null;
++        if (onFido2ApiFailed == null || mIsImmediateIncognito) {
++            maybeRunSuccessCallbacks(CallbacksToRun.RUN_CRED_MAN_CALLBACK);
++            return;
++        }
++        mCredManRanAfterFido2ApiFailure = true;
++        onFido2ApiFailed.run();
++    }
++
+     private void reset() {
+         mFido2ApiRunnable = null;
+         mCredManRunnable = null;
++        // Vanadium: see onCredManSuccessful(Runnable, Runnable).
++        mCredManRunnableAfterFido2ApiFailure = null;
++        mCredManRanAfterFido2ApiFailure = false;
+         mFido2ApiStatus = Status.NONE;
+         mCredManStatus = Status.NONE;
+         mCredManCancelled = false;
+diff --git a/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManHelper.java b/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManHelper.java
+index b8f529ab66abd..5e46508179ab9 100644
+--- a/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManHelper.java
++++ b/components/webauthn/android/java/src/org/chromium/components/webauthn/cred_man/CredManHelper.java
+@@ -432,7 +432,22 @@ public class CredManHelper {
+                                     };
+                         }
+ 
+-                        localBarrier.onCredManSuccessful(barrierCallback);
++                        if (options.mediation == Mediation.MODAL) {
++                            // Vanadium: in BOTH mode a modal request shows its UI only after the
++                            // Play Services credential list arrives. If that call fails, complete
++                            // the request through CredMan rather than leaving it pending.
++                            localBarrier.onCredManSuccessful(
++                                    barrierCallback,
++                                    () ->
++                                            startModalGetRequestAfterFido2ApiFailure(
++                                                    options,
++                                                    originString,
++                                                    clientDataJson,
++                                                    clientDataHash,
++                                                    ignoreGpm));
++                        } else {
++                            localBarrier.onCredManSuccessful(barrierCallback);
++                        }
+                         mMetricsHelper.recordCredmanPrepareRequestHistogram(
+                                 hasPublicKeyCredentials
+                                         ? CredManPrepareRequestEnum.SUCCESS_HAS_RESULTS
+@@ -471,6 +486,35 @@ public class CredManHelper {
+         mMetricsHelper.recordCredmanPrepareRequestHistogram(CredManPrepareRequestEnum.SENT_REQUEST);
+     }
+ 
++    // Vanadium: see the caller in startPrefetchRequest.
++    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
++    private void startModalGetRequestAfterFido2ApiFailure(
++            GetCredentialOptions options,
++            String originString,
++            byte @Nullable [] clientDataJson,
++            byte @Nullable [] clientDataHash,
++            boolean ignoreGpm) {
++        if (mCancellableUiState != CancellableUiState.WAITING_FOR_SELECTION) {
++            // The request was cancelled after the prefetch completed.
++            return;
++        }
++        log(TAG, "Play Services enumeration failed, sending the modal request to CredMan");
++        // As for a modal request sent only to CredMan, CredMan's result, the user cancelling and
++        // no credentials being found all complete the request.
++        setRequestPasswords(false);
++        setNoCredentialsFallback(null);
++        int result =
++                startGetRequest(options, originString, clientDataJson, clientDataHash, ignoreGpm);
++        if (result == AuthenticatorStatus.SUCCESS) return;
++        WebauthnRequestCallback callback = mAuthenticationContextProvider.getRequestCallback();
++        if (callback == null) return;
++        RequestMetrics metrics =
++                new RequestMetrics.Builder()
++                        .setGetAssertionResult(CredentialRequestResult.ANDROID_CRED_MAN_ERROR)
++                        .build();
++        callback.onComplete(WebauthnRequestResponse.forFailedGetCredential(result, metrics));
++    }
++
+     public void setNoCredentialsFallback(@Nullable Runnable noCredentialsFallback) {
+         mNoCredentialsFallback = noCredentialsFallback;
+     }
+diff --git a/components/webauthn/android/junit/src/org/chromium/components/webauthn/Fido2CredentialRequestRobolectricTest.java b/components/webauthn/android/junit/src/org/chromium/components/webauthn/Fido2CredentialRequestRobolectricTest.java
+index 4f09414614ce5..5043c10f1f9b8 100644
+--- a/components/webauthn/android/junit/src/org/chromium/components/webauthn/Fido2CredentialRequestRobolectricTest.java
++++ b/components/webauthn/android/junit/src/org/chromium/components/webauthn/Fido2CredentialRequestRobolectricTest.java
+@@ -671,6 +671,115 @@ public class Fido2CredentialRequestRobolectricTest {
+         assertThat(mFido2ApiCallHelper.mGetAssertionCalled).isFalse();
+     }
+ 
++    // Vanadium: modal get in BOTH mode where the Play Services enumeration fails. CredManHelper is
++    // mocked, so the test stands in for it and registers its callbacks with the real Barrier.
++    private Barrier startBothModeModalRequestWithRealBarrier() {
++        setGetCredentialRequestOptions(/* hasAllowList= */ false);
++        CredManSupportProvider.setupForTesting(
++                /* overrideAndroidVersion= */ Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
++                /* overrideForcesGpm= */ TriState.FALSE);
++        Barrier barrier = new Barrier(mAuthenticationContextProviderMock);
++        mRequest.setBarrierForTesting(barrier);
++
++        handleGetCredentialRequest();
++
++        verify(mCredManHelperMock)
++                .startPrefetchRequest(
++                        eq(mRequestOptions),
++                        any(),
++                        any(),
++                        any(),
++                        eq(barrier),
++                        any(),
++                        /* ignoreGpm= */ eq(true));
++        return barrier;
++    }
++
++    private void verifyCredManFallbackRanAlone(Runnable credManCallback, Runnable credManFallback) {
++        verify(credManFallback, times(1)).run();
++        verify(credManCallback, never()).run();
++        verify(mBrowserBridgeMock, never())
++                .onCredentialsDetailsListReceived(any(), any(), anyInt(), any(), any(), any());
++        // The fallback completes the request through CredMan, not the barrier.
++        assertThat(mCallback.getStatus()).isNull();
++    }
++
++    @Test
++    public void testModalGetCredential_bothMode_enumerationFailsAfterCredManPrefetch() {
++        Barrier barrier = startBothModeModalRequestWithRealBarrier();
++        Runnable credManCallback = Mockito.mock(Runnable.class);
++        Runnable credManFallback = Mockito.mock(Runnable.class);
++
++        barrier.onCredManSuccessful(credManCallback, credManFallback);
++        verifyGetCredentialsAndTriggerFailure(
++                GmsCoreGetCredentialsHelper.Reason.GET_ASSERTION_NON_GOOGLE,
++                new IllegalStateException("injected error"));
++
++        verifyCredManFallbackRanAlone(credManCallback, credManFallback);
++    }
++
++    @Test
++    public void testModalGetCredential_bothMode_enumerationFailsBeforeCredManPrefetch() {
++        Barrier barrier = startBothModeModalRequestWithRealBarrier();
++        Runnable credManCallback = Mockito.mock(Runnable.class);
++        Runnable credManFallback = Mockito.mock(Runnable.class);
++
++        verifyGetCredentialsAndTriggerFailure(
++                GmsCoreGetCredentialsHelper.Reason.GET_ASSERTION_NON_GOOGLE,
++                new IllegalStateException("injected error"));
++        verify(credManFallback, never()).run();
++        barrier.onCredManSuccessful(credManCallback, credManFallback);
++
++        verifyCredManFallbackRanAlone(credManCallback, credManFallback);
++    }
++
++    @Test
++    public void testModalGetCredential_bothMode_fallbackConsumed_runsOnce() {
++        Barrier barrier = startBothModeModalRequestWithRealBarrier();
++        Runnable credManCallback = Mockito.mock(Runnable.class);
++        Runnable credManFallback = Mockito.mock(Runnable.class);
++
++        barrier.onCredManSuccessful(credManCallback, credManFallback);
++        verifyGetCredentialsAndTriggerFailure(
++                GmsCoreGetCredentialsHelper.Reason.GET_ASSERTION_NON_GOOGLE,
++                new IllegalStateException("injected error"));
++        // A duplicate failure report must neither start Credential Manager a second time nor
++        // register the request with the browser bridge through the ordinary CredMan callback.
++        barrier.onFido2ApiFailed(AuthenticatorStatus.NOT_ALLOWED_ERROR);
++
++        verifyCredManFallbackRanAlone(credManCallback, credManFallback);
++    }
++
++    @Test
++    public void testModalGetCredential_bothMode_enumerationAndCredManFail_notAllowedError() {
++        Barrier barrier = startBothModeModalRequestWithRealBarrier();
++
++        verifyGetCredentialsAndTriggerFailure(
++                GmsCoreGetCredentialsHelper.Reason.GET_ASSERTION_NON_GOOGLE,
++                new IllegalStateException("injected error"));
++        barrier.onCredManFailed(AuthenticatorStatus.UNKNOWN_ERROR);
++
++        assertThat(mCallback.getStatus()).isEqualTo(AuthenticatorStatus.NOT_ALLOWED_ERROR);
++    }
++
++    @Test
++    public void testModalGetCredential_bothMode_enumerationSucceeds_fallbackNotRun() {
++        Barrier barrier = startBothModeModalRequestWithRealBarrier();
++        Runnable credManCallback = Mockito.mock(Runnable.class);
++        Runnable credManFallback = Mockito.mock(Runnable.class);
++
++        barrier.onCredManSuccessful(credManCallback, credManFallback);
++        verifyGetCredentialsAndTriggerSuccess(
++                GmsCoreGetCredentialsHelper.Reason.GET_ASSERTION_NON_GOOGLE,
++                Collections.emptyList());
++
++        verify(credManCallback, times(1)).run();
++        verify(credManFallback, never()).run();
++        verify(mBrowserBridgeMock, times(1))
++                .onCredentialsDetailsListReceived(
++                        any(), any(), eq(AssertionMediationType.MODAL), any(), any(), any());
++    }
++
+     @Test
+     public void testGetCredential_allowListMatch_goesToPlayServices() {
+         setGetCredentialRequestOptions(/* hasAllowList= */ true);
+diff --git a/components/webauthn/android/junit/src/org/chromium/components/webauthn/cred_man/CredManHelperRobolectricTest.java b/components/webauthn/android/junit/src/org/chromium/components/webauthn/cred_man/CredManHelperRobolectricTest.java
+index f610e56ace606..e8fb13fb60305 100644
+--- a/components/webauthn/android/junit/src/org/chromium/components/webauthn/cred_man/CredManHelperRobolectricTest.java
++++ b/components/webauthn/android/junit/src/org/chromium/components/webauthn/cred_man/CredManHelperRobolectricTest.java
+@@ -1015,6 +1015,93 @@ public class CredManHelperRobolectricTest {
+         watcher.assertExpected();
+     }
+ 
++    // Vanadium: a modal prefetch in BOTH mode registers a fallback with the barrier, which runs
++    // instead of the browser bridge callback if the Play Services enumeration fails.
++    private Runnable startModalPrefetchAndCaptureFido2ApiFailureCallback() {
++        mRequestOptions.mediation = Mediation.MODAL;
++        mRequestCallback =
++                WebauthnRequestCallback.forGetCredential(mGetCredentialResponseCallback, null);
++        when(mAuthenticationContextProviderMock.getRequestCallback()).thenReturn(mRequestCallback);
++
++        mCredManHelper.startPrefetchRequest(
++                mRequestOptions,
++                mOriginString,
++                /* clientDataJson= */ null,
++                mClientDataHash,
++                mBarrier,
++                /* stopImmediateTimer= */ null,
++                /* ignoreGpm= */ true);
++
++        ShadowCredentialManager shadowCredentialManager = Shadow.extract(mCredentialManager);
++        shadowCredentialManager
++                .getPrepareGetCredentialCallback()
++                .onResult(Shadow.newInstanceOf(PrepareGetCredentialResponse.class));
++
++        ArgumentCaptor<Runnable> barrierCallback = ArgumentCaptor.forClass(Runnable.class);
++        ArgumentCaptor<Runnable> fido2ApiFailureCallback = ArgumentCaptor.forClass(Runnable.class);
++        verify(mBarrier)
++                .onCredManSuccessful(barrierCallback.capture(), fido2ApiFailureCallback.capture());
++        verify(mBarrier, never()).onCredManSuccessful(any());
++        verify(mBarrier, never()).onCredManFailed(anyInt());
++        return fido2ApiFailureCallback.getValue();
++    }
++
++    private int getCompletedStatus() {
++        ArgumentCaptor<org.chromium.blink.mojom.GetCredentialResponse> response =
++                ArgumentCaptor.forClass(org.chromium.blink.mojom.GetCredentialResponse.class);
++        verify(mGetCredentialResponseCallback, times(1)).call(response.capture());
++        return response.getValue().getGetAssertionResponse().status;
++    }
++
++    @Test
++    public void testModalPrefetch_fido2ApiFailed_noCredential_notAllowedError() {
++        startModalPrefetchAndCaptureFido2ApiFailureCallback().run();
++
++        ShadowCredentialManager shadowCredentialManager = Shadow.extract(mCredentialManager);
++        assertThat(shadowCredentialManager.getGetCredentialCallback()).isNotNull();
++        verify(mGetCredentialResponseCallback, never()).call(any());
++        shadowCredentialManager
++                .getGetCredentialCallback()
++                .onError(
++                        new GetCredentialException(
++                                GetCredentialException.TYPE_NO_CREDENTIAL, "Message"));
++
++        assertThat(getCompletedStatus()).isEqualTo(AuthenticatorStatus.NOT_ALLOWED_ERROR);
++        verify(mBrowserBridge, never())
++                .onCredManConditionalRequestPending(any(), anyBoolean(), any());
++    }
++
++    @Test
++    public void testModalPrefetch_fido2ApiFailed_userCancel_notAllowedError() {
++        startModalPrefetchAndCaptureFido2ApiFailureCallback().run();
++
++        ShadowCredentialManager shadowCredentialManager = Shadow.extract(mCredentialManager);
++        shadowCredentialManager
++                .getGetCredentialCallback()
++                .onError(
++                        new GetCredentialException(
++                                GetCredentialException.TYPE_USER_CANCELED, "Message"));
++
++        assertThat(getCompletedStatus()).isEqualTo(AuthenticatorStatus.NOT_ALLOWED_ERROR);
++        verify(mMetricsHelper, times(1))
++                .reportGetCredentialMetrics(eq(CredManGetRequestEnum.CANCELLED), anyInt());
++    }
++
++    @Test
++    public void testModalPrefetch_cancelledBeforeFido2ApiFailed_doesNotStartGetRequest() {
++        Runnable fido2ApiFailureCallback = startModalPrefetchAndCaptureFido2ApiFailureCallback();
++        mCredManHelper.cancelGetAssertion(AuthenticatorStatus.ABORT_ERROR);
++        verify(mBarrier).onCredManCancelled(AuthenticatorStatus.ABORT_ERROR);
++
++        fido2ApiFailureCallback.run();
++
++        ShadowCredentialManager shadowCredentialManager = Shadow.extract(mCredentialManager);
++        assertThat(shadowCredentialManager.getGetCredentialCallback()).isNull();
++        verify(mMetricsHelper, never())
++                .reportGetCredentialMetrics(eq(CredManGetRequestEnum.SENT_REQUEST), anyInt());
++        verify(mGetCredentialResponseCallback, never()).call(any());
++    }
++
+     /** Expects exactly one STARTED and one {@code terminalEvent} sample in {@code histogram}. */
+     private static HistogramWatcher expectApiCall(
+             String histogram, @ApiCallEvent int terminalEvent) {
