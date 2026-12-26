@@ -28,6 +28,7 @@ proprietary_codecs = true
 
 is_cfi = true
 use_cfi_cast = true
+use_cfi_rust = true
 # This feature currently now works with with is_cfi=true, as of M146+.
 # Remove the comment indicator if compatibility issues are found in the future.
 # use_relative_vtables_abi = false

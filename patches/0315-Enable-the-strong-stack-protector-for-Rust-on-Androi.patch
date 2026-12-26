@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: quh4gko8 <88831734+quh4gko8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:20:37 +0000
+Subject: [PATCH] Enable the strong stack protector for Rust on Android
+
+Match -fstack-protector-strong, which is already used for C and C++.
+
+Include host tools built for Android. Proc macros and build scripts
+use rustc's prebuilt standard library, which lacks stack protection.
+Allow partial stack protection only in that toolchain.
+
+Require full stack protection for Android target crates. Do not
+propagate the host allowance into the binaries shipped on Android.
+---
+ vanadium/chromium_src/build/config/BUILD.gn | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/vanadium/chromium_src/build/config/BUILD.gn b/vanadium/chromium_src/build/config/BUILD.gn
+index c2a5ae017deb8..02a41bd208a26 100644
+--- a/vanadium/chromium_src/build/config/BUILD.gn
++++ b/vanadium/chromium_src/build/config/BUILD.gn
+@@ -45,4 +45,17 @@ config("compiler") {
+       "-Wno-unused-command-line-argument",
+     ]
+   }
++
++  # Match -fstack-protector-strong for C and C++, including host tools.
++  if ((is_posix || is_fuchsia) && current_os != "aix" &&
++      (!is_apple || is_debug)) {
++    rustflags += [ "-Zstack-protector=strong" ]
++    if (toolchain_for_rust_host_build_tools) {
++      # Proc macros and build scripts must use rustc's prebuilt standard
++      # library, which was built without stack protection.
++      rustflags += [ "-Zallow-partial-mitigations=stack-protector" ]
++    } else if (is_android) {
++      rustflags += [ "-Zdeny-partial-mitigations=stack-protector" ]
++    }
++  }
+ }
